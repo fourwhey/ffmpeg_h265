@@ -5,6 +5,10 @@
   Discovers files, precomputes encode work items, and runs up to -MaxParallelJobs ffmpeg
   processes concurrently. Uses a synchronized hashtable for progress state and renders
   a parent + per-job Write-Progress display. Logging is job-scoped and thread-safe.
+  Failed encodes and preflight attempts log the command and full stderr with -LogEnabled,
+  without requiring -LogVerbose. Final failure summaries repeat the last eight stderr lines.
+  Subtitle streams whose codec ffmpeg cannot identify are recovered by forcing a text decoder
+  so they are preserved instead of aborting the encode when the muxer writes the output header.
 .PARAMETER Path
   Required for encode and -Analyze runs; optional for -Compact and standalone -ViewReport
 .PARAMETER MaxParallelJobs
@@ -36,7 +40,7 @@
 .PARAMETER SkipArrRefresh
   Skip Radarr/Sonarr refresh after completion
 .PARAMETER LogEnabled
-  Enable file logging
+  Enable file logging, including failed encode/preflight commands and full stderr
 .PARAMETER LogVerbose
   Enable verbose logging
 .PARAMETER ExitOnError
@@ -49,6 +53,8 @@
   ISO 639-2 audio language codes to keep; supports one or many values
 .PARAMETER SubLang
   ISO 639-2 subtitle language codes to keep; supports one or many values
+.PARAMETER UnmappableSubtitleAction
+  How to handle subtitle streams whose codec ffprobe cannot identify (missing, 'none' or 'unknown' codec_name), such as the non-standard S_TEXT/WEBVTT matroska CodecID. 'Recover' (default) forces the subrip decoder on those input streams so the subtitles are preserved; 'Exclude' drops them. Either way the encode no longer aborts with exit code -40.
 .PARAMETER LastRunDate
   Only process files modified after this date
 .PARAMETER SkipFileLock
@@ -85,6 +91,9 @@
   .\ffmpeg_h265.ps1 -Path "Z:\Movies" -Analyze
   Analyze MediaAudit and generate report files without encoding.
 .EXAMPLE
+  .\ffmpeg_h265.ps1 -Path "V:\Media\TV Shows" -UnmappableSubtitleAction Exclude
+  Drops subtitle streams with an unidentifiable codec instead of recovering them with the subrip decoder.
+.EXAMPLE
   .\ffmpeg_h265.ps1 -ViewReport
   Launch report viewer and open the runtime report without requiring -Path or config.
 #>
@@ -115,6 +124,7 @@ param(
   [Parameter(Mandatory = $false)][scriptblock] $UserFilter = { $_.Length -ne -1 },
   [Parameter(Mandatory = $false)][string[]] $AudioLang = @("eng", "jpn"),
   [Parameter(Mandatory = $false)][string[]] $SubLang = @("eng"),
+  [Parameter(Mandatory = $false)][ValidateSet("Recover", "Exclude")][string] $UnmappableSubtitleAction = "Recover",
   [Parameter(Mandatory = $false)][datetime] $LastRunDate,
   [Parameter(Mandatory = $false)][switch] $SkipFileLock = $false,
   [Parameter(Mandatory = $false, HelpMessage = "Directory containing the .config.json file")][string] $ConfigPath = "",
@@ -159,6 +169,9 @@ $script:ChildWatchdogProcess = $null
 $script:TestProbeAnalyzeDuration = '64M'
 $script:TestProbeSize = '64M'
 $script:TestFrameCount = 48
+# Decoder forced on subtitle streams whose codec ffmpeg cannot identify. Those packets still hold
+# plain subtitle text, so the subrip decoder parses them and lets the stream be remuxed normally.
+$script:UnmappableSubtitleDecoder = 'subrip'
 $script:CudaAv1DecodeSupportKnown = $false
 $script:CudaAv1DecodeSupported = $false
 
@@ -1696,7 +1709,7 @@ function Test-CudaAv1DecodeSupport {
 
     if (-not $p.WaitForExit(15000)) {
       try { $p.Kill() } catch { }
-      try { $p.WaitForExit(2000) } catch { }
+      try { [void]$p.WaitForExit(2000) } catch { }
       Write-ParallelLog -Message "CUDA AV1 decode capability probe timed out; treating as unsupported." -Level Warning -Target Both -JobId $JobId
       return $false
     }
@@ -1787,6 +1800,40 @@ function Write-VerboseParallelLog {
   if (-not $LogVerbose) { return }
 
   Write-ParallelLog -Message "[VERBOSE] $Message" -Target Log -JobId $JobId
+}
+
+function Read-FFmpegFailureDetails {
+  [OutputType([string])]
+  param(
+    [System.Threading.Tasks.Task[string]]$StderrTask,
+    [Parameter(Mandatory = $true)][string]$Command,
+    [int]$JobId,
+    [LogLevel]$Level = [LogLevel]::Error
+  )
+
+  Write-ParallelLog -Message "Failed command: $Command" -Level $Level -Target Log -JobId $JobId
+
+  $stderr = ""
+  if ($StderrTask) {
+    try { $stderr = $StderrTask.GetAwaiter().GetResult() }
+    catch {
+      $detail = "Unable to read ffmpeg stderr: $($_.Exception.Message)"
+      Write-ParallelLog -Message $detail -Level $Level -Target Both -JobId $JobId
+      return $detail
+    }
+  }
+
+  $lines = @($stderr -split '\r\n|\n|\r' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+  if ($lines.Count -eq 0) {
+    $detail = "No ffmpeg stderr was captured."
+    Write-ParallelLog -Message $detail -Level $Level -Target Both -JobId $JobId
+    return $detail
+  }
+
+  foreach ($line in $lines) {
+    Write-ParallelLog -Message "ffmpeg stderr: $line" -Level $Level -Target Log -JobId $JobId
+  }
+  return (($lines | Select-Object -Last 8 | ForEach-Object { $_.Trim() }) -join ' | ')
 }
 
 if ($loadedConfigDirectory) {
@@ -1892,7 +1939,7 @@ function Get-FFprobeJson {
         Write-VerboseParallelLog -Message "ffprobe cancel cleanup could not kill process for '$InputPath': $($_.Exception.Message)"
       }
 
-      try { $probeProcess.WaitForExit(100) }  # timeout guard
+      try { [void]$probeProcess.WaitForExit(100) }  # timeout guard
       catch {
         Write-VerboseParallelLog -Message "Exception while waiting for ffprobe process to exit: $($_.Exception.Message)"
       }
@@ -1905,7 +1952,7 @@ function Get-FFprobeJson {
         Write-VerboseParallelLog -Message "ffprobe timeout cleanup could not kill process for '$InputPath': $($_.Exception.Message)"
       }
 
-      try { $probeProcess.WaitForExit(100) }  # timeout guard
+      try { [void]$probeProcess.WaitForExit(100) }  # timeout guard
       catch {
         Write-VerboseParallelLog -Message "Exception while waiting for ffprobe process to exit: $($_.Exception.Message)"
       }
@@ -2240,18 +2287,98 @@ function Get-SubMapArg {
   return "-map 0:s"
 }
 
+function Test-UnmappableSubtitleStream {
+  [OutputType([bool])]
+  param([object]$Stream)
+
+  if ($null -eq $Stream) { return $true }
+
+  # ffprobe omits codec_name entirely when it cannot identify the subtitle codec. The common real
+  # world case is a non-standard matroska CodecID such as S_TEXT/WEBVTT: the Matroska spec defines
+  # WebVTT as D_WEBVTT/SUBTITLES, so ffmpeg's demuxer table does not recognize S_TEXT/WEBVTT and
+  # leaves the stream as "Subtitle: none". Copying such a stream makes the matroska muxer fail
+  # header writing with "Subtitle codec none (0) is not supported", aborting the encode with -40.
+  $codecName = "$($Stream.codec_name)".Trim()
+  if ([string]::IsNullOrWhiteSpace($codecName)) { return $true }
+  if ($codecName -iin @('none', 'unknown')) { return $true }
+
+  return $false
+}
+
+function Get-SubtitleRecoveryPlan {
+  <#
+    Builds input-side decoder overrides that make otherwise unmappable subtitle streams usable.
+    The packets of these streams still carry plain subtitle text, so forcing the subrip decoder on
+    the specific input stream lets ffmpeg parse and remux them normally instead of discarding them.
+    Overrides are applied per stream (-c:s:<ordinal>) so well identified streams are never touched.
+  #>
+  param(
+    [object[]]$AllSubStreams,
+    [object[]]$UnmappableSubStreams
+  )
+
+  $overrides = New-Object System.Collections.Generic.List[string]
+  $recovered = New-Object System.Collections.Generic.List[object]
+
+  foreach ($stream in @($UnmappableSubStreams)) {
+    # Input decoder overrides address the stream by its subtitle-type ordinal, not its absolute index.
+    $ordinal = [array]::IndexOf(@($AllSubStreams), $stream)
+    if ($ordinal -lt 0) { continue }
+    [void]$overrides.Add("-c:s:$ordinal $script:UnmappableSubtitleDecoder")
+    [void]$recovered.Add($stream)
+  }
+
+  return [PSCustomObject]@{
+    InputArgs        = ($overrides -join ' ')
+    RecoveredStreams = $recovered.ToArray()
+  }
+}
+
 function Get-EncodeAnalysis {
-  param([object]$Probe)
+  param(
+    [object]$Probe,
+    [int]$JobId = 0
+  )
 
   $videoStreams = @($Probe.streams | Where-Object { $_.codec_type -ieq 'video' })
   $audioStreams = @($Probe.streams | Where-Object { $_.codec_type -ieq 'audio' })
-  $subStreams = @($Probe.streams | Where-Object { $_.codec_type -ieq 'subtitle' })
+  $allSubStreams = @($Probe.streams | Where-Object { $_.codec_type -ieq 'subtitle' })
+  $unmappableSubStreams = @($allSubStreams | Where-Object { Test-UnmappableSubtitleStream -Stream $_ })
   $primaryVideo = $videoStreams | Select-Object -First 1
+
+  $subInputArgs = ''
+  $excludedSubStreams = @()
+  $subStreams = $allSubStreams
+
+  if ($unmappableSubStreams.Count -gt 0) {
+    $detail = ($unmappableSubStreams | ForEach-Object {
+        $lang = if ($_.tags -and $_.tags.language) { $_.tags.language } else { 'und' }
+        "#$($_.index) ($lang)"
+      }) -join ', '
+
+    if ($UnmappableSubtitleAction -eq 'Recover') {
+      $recoveryPlan = Get-SubtitleRecoveryPlan -AllSubStreams $allSubStreams -UnmappableSubStreams $unmappableSubStreams
+      $subInputArgs = $recoveryPlan.InputArgs
+      Write-ParallelLog -Message "Recovering $($unmappableSubStreams.Count) subtitle stream(s) with an unidentified codec by forcing the '$script:UnmappableSubtitleDecoder' decoder: $detail" -Level Warning -Target Both -JobId $JobId
+    }
+    else {
+      $excludedSubStreams = $unmappableSubStreams
+      $subStreams = @($allSubStreams | Where-Object { -not (Test-UnmappableSubtitleStream -Stream $_) })
+      Write-ParallelLog -Message "Excluding $($unmappableSubStreams.Count) subtitle stream(s) with an unidentified codec that cannot be stream-copied: $detail" -Level Warning -Target Both -JobId $JobId
+    }
+  }
 
   $audioPlan = Get-LanguageMapPlan -LangValues $AudioLang -Streams $audioStreams -TypeToken 'a'
   $subPlan = Get-LanguageMapPlan -LangValues $SubLang -Streams $subStreams -TypeToken 's'
   $audioMap = $audioPlan.MapArg
   $subMap = $subPlan.MapArg
+
+  # Language and wildcard selectors still resolve to excluded streams, so remove them explicitly.
+  # Negative maps must follow the positive selector they filter.
+  if ($excludedSubStreams.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace($subMap)) {
+    $subMap = ($subMap + ' ' + (($excludedSubStreams | ForEach-Object { "-map -0:$($_.index)" }) -join ' ')).Trim()
+  }
+
   $audioDisposition = ""
   $subDisposition = ""
   $preferredAudioIndex = Get-PreferredMappedDefaultIndex -MappedStreams $audioPlan.MappedStreams
@@ -2269,6 +2396,7 @@ function Get-EncodeAnalysis {
   return [PSCustomObject]@{
     AudioMap     = $audioMap
     SubMap       = $subMap
+    SubInputArgs = $subInputArgs
     AudioDisp    = $audioDisposition
     SubDisp      = $subDisposition
     ScaleArg     = $scaleArg
@@ -2530,13 +2658,9 @@ function Invoke-EncodeTestWithFallback {
       return $effectiveArgs
     }
 
-    $err = ""
-    try { $err = $stderrTask.GetAwaiter().GetResult().Trim() }
-    catch { $err = "" }
-    $errSummary = "Unknown ffmpeg test error"
-    if (-not [string]::IsNullOrWhiteSpace($err)) { $errSummary = ($err -split "`r?`n")[0].Trim() }
+    $errSummary = Read-FFmpegFailureDetails -StderrTask $stderrTask -Command "$($script:ffmpeg_exe) $testArgs" -JobId $JobId -Level Warning
 
-    Write-ParallelLog -Message "Test command failed (attempt $attempt/$maxAttempts): $errSummary" -Level Warning -Target Both -JobId $JobId
+    Write-ParallelLog -Message "Test command failed (attempt $attempt/$maxAttempts). ExitCode=$exitCode. $errSummary" -Level Warning -Target Both -JobId $JobId
 
     $fallbackIndex = $attempt - 1
     if ($fallbackIndex -ge $fallbackSteps.Count) { break }
@@ -2553,7 +2677,7 @@ function Invoke-EncodeTestWithFallback {
     $attempt++
   }
 
-  throw "ffmpeg test command failed after $maxAttempts attempts for encoder '$($hwProfile.Name)'."
+  throw "ffmpeg test command failed after $maxAttempts attempts for encoder '$($hwProfile.Name)'. ExitCode=$exitCode. $errSummary"
 }
 
 function ConvertTo-BaseNameCodecTag {
@@ -3281,11 +3405,13 @@ function Start-TestProcess {
   $analysis = $JobState.Analysis
   $audioMap = $analysis.AudioMap
   $subMap = $analysis.SubMap
+  $subInputArgs = ''
+  if (-not [string]::IsNullOrWhiteSpace($analysis.SubInputArgs)) { $subInputArgs = "$($analysis.SubInputArgs) " }
   $audioDisp = $analysis.AudioDisp
   $subDisp = $analysis.SubDisp
   $scaleArg = $analysis.ScaleArg
 
-  Write-VerboseParallelLog -Message "Job analysis selected. AudioMap='$audioMap' SubMap='$subMap' AudioDisp='$audioDisp' SubDisp='$subDisp' ScaleArg='$scaleArg'" -JobId $JobId
+  Write-VerboseParallelLog -Message "Job analysis selected. AudioMap='$audioMap' SubMap='$subMap' SubInputArgs='$($analysis.SubInputArgs)' AudioDisp='$audioDisp' SubDisp='$subDisp' ScaleArg='$scaleArg'" -JobId $JobId
 
   $bitrateArg = ""
   if (-not [string]::IsNullOrWhiteSpace($BitrateControl)) { $bitrateArg = "-b:v $BitrateControl " }
@@ -3311,7 +3437,7 @@ function Start-TestProcess {
   $testProbeArgs = "-analyzeduration $($script:TestProbeAnalyzeDuration) -probesize $($script:TestProbeSize)"
 
   $ffmpegArgs = "-hide_banner -y -threads 0 ${hwaccelArgs}-copy_unknown $encodeProbeArgs "
-  $ffmpegArgs += "-nostats -stats_period 0.25 -progress `"$progressTarget`" -i `"$($item.FullName)`" "
+  $ffmpegArgs += "-nostats -stats_period 0.25 -progress `"$progressTarget`" $subInputArgs-i `"$($item.FullName)`" "
   $ffmpegArgs += "$scaleArg -default_mode infer_no_subs -map 0:v:0 $audioMap $subMap $audioDisp $subDisp -dn -map_metadata 0 -map_chapters 0 "
   $ffmpegArgs += "-c:v $($hwProfile.Encoder) -c:a copy -c:s copy "
   $ffmpegArgs += $codecArgs
@@ -3495,20 +3621,17 @@ function Update-ProgressState {
       continue
     }
 
-    $err = ""
-    try { $err = $job.TestStderrTask.GetAwaiter().GetResult().Trim() }
-    catch { $err = "" }
+    $errSummary = Read-FFmpegFailureDetails -StderrTask $job.TestStderrTask -Command "$($script:ffmpeg_exe) $($job.TestArgs)" -JobId $k -Level Warning
     $job.TestStderrTask = $null
-    $errSummary = "Unknown ffmpeg test error"
-    if (-not [string]::IsNullOrWhiteSpace($err)) { $errSummary = ($err -split "`r?`n")[0].Trim() }
 
-    Write-ParallelLog -Message "Test command failed (attempt $($job.TestAttempt)/$($job.TestMaxAttempts)): $errSummary" -Level Warning -Target Both -JobId $k
+    Write-ParallelLog -Message "Test command failed (attempt $($job.TestAttempt)/$($job.TestMaxAttempts)). ExitCode=$exitCode. $errSummary" -Level Warning -Target Both -JobId $k
 
     $fallbackIndex = $job.TestAttempt - 1
     if ($fallbackIndex -ge $job.TestFallbackSteps.Count) {
       $job.State = "Failed"
       $job.Status = "Failed (test exhausted)"
-      $job.Error = "ffmpeg test command failed after $($job.TestMaxAttempts) attempts for encoder '$($script:HWProfile.Name)'."
+      $job.ExitCode = $exitCode
+      $job.Error = "ffmpeg test command failed after $($job.TestMaxAttempts) attempts for encoder '$($script:HWProfile.Name)'. ExitCode=$exitCode. $errSummary"
       Write-ParallelLog -Message $job.Error -Level Error -Target Both -JobId $k
       continue
     }
@@ -3653,18 +3776,33 @@ function Update-ProgressState {
       else {
         $job.State = "Failed"
         $job.Status = "Failed (ExitCode=$($job.ExitCode))"
-        $stderr = ""
-        if ($job.StderrTask) {
-          try { $stderr = $job.StderrTask.GetAwaiter().GetResult() }
-          catch { $stderr = "" }
-        }
-        if (-not [string]::IsNullOrWhiteSpace($stderr)) {
-          $job.Error = ($stderr -split "`r?`n" | Select-Object -First 1)
-        }
+        $job.Error = Read-FFmpegFailureDetails -StderrTask $job.StderrTask -Command "$($script:ffmpeg_exe) $($job.Process.StartInfo.Arguments)" -JobId $k
+        $job.StderrTask = $null
         Write-ParallelLog -Message "Encode failed: $($job.Item.Name). ExitCode=$($job.ExitCode). $($job.Error)" -Level Error -Target Both -JobId $k
       }
     }
   }
+}
+
+function Get-ProgressBufferWidth {
+  [OutputType([int])]
+  param()
+
+  # Redirected, headless, and service hosts throw "The handle is invalid" on [console]::BufferWidth.
+  # Fall back to the host's raw UI, then a fixed width, so progress rendering never aborts the run.
+  try {
+    $consoleWidth = [console]::BufferWidth
+    if ($consoleWidth -gt 0) { return $consoleWidth }
+  }
+  catch { $null = $_ }
+
+  try {
+    $rawUiWidth = $Host.UI.RawUI.BufferSize.Width
+    if ($rawUiWidth -gt 0) { return $rawUiWidth }
+  }
+  catch { $null = $_ }
+
+  return 120
 }
 
 function Show-ParallelProgress {
@@ -3760,7 +3898,7 @@ function Show-ParallelProgress {
     }
 
     $leftPrefix = "$pctText $($speedText)x | "
-    $bufferWidth = [Math]::Max(70, [Math]::Min([console]::BufferWidth, 160))
+    $bufferWidth = [Math]::Max(70, [Math]::Min((Get-ProgressBufferWidth), 160))
     $maxTitleLength = [Math]::Max(8, ($bufferWidth - $leftPrefix.Length - 10))
     if ($title.Length -gt $maxTitleLength) {
       $title = $title.Substring(0, ($maxTitleLength - 3)) + "..."
@@ -3968,7 +4106,7 @@ function Get-QueuedWorkItem {
     }
   }
 
-  $analysis = Get-EncodeAnalysis -Probe $probe
+  $analysis = Get-EncodeAnalysis -Probe $probe -JobId $JobId
   $streamSummary = "video=$(@($probe.streams | Where-Object { $_.codec_type -ieq 'video' }).Count) audio=$(@($probe.streams | Where-Object { $_.codec_type -ieq 'audio' }).Count) sub=$(@($probe.streams | Where-Object { $_.codec_type -ieq 'subtitle' }).Count)"
   Write-VerboseParallelLog -Message "Preflight analysis for '$($Item.Name)': $streamSummary maps=[audio:$($analysis.AudioMap)] [sub:$($analysis.SubMap)] scale='$($analysis.ScaleArg)'" -JobId $JobId
 
@@ -4087,7 +4225,7 @@ function Stop-ParallelExecution {
         }
 
         if ($killed) {
-          try { $active.Process.WaitForExit(5000) }  # timeout guard
+          try { [void]$active.Process.WaitForExit(5000) }  # timeout guard
           catch {
             Write-VerboseParallelLog -Message "Exception while waiting for ffmpeg process to exit: $($_.Exception.Message)" -JobId $active.Id
           }
@@ -4098,7 +4236,7 @@ function Stop-ParallelExecution {
       # Kill test process (Testing state).
       if ($active.TestProcess -and (-not $active.TestProcess.HasExited)) {
         try { $active.TestProcess.Kill() } catch { }
-        try { $active.TestProcess.WaitForExit(5000) } catch { }
+        try { [void]$active.TestProcess.WaitForExit(5000) } catch { }
         $active.TestProcess = $null
         $active.Status = "Canceled"
       }
@@ -4140,7 +4278,7 @@ function Register-CancellationHandler {
             }
 
             if ($killed) {
-              try { $active.Process.WaitForExit(5000) }  # timeout guard
+              try { [void]$active.Process.WaitForExit(5000) }  # timeout guard
               catch {
                 Write-VerboseParallelLog -Message "Exception while waiting for ffmpeg process to exit: $($_.Exception.Message)" -JobId $active.Id
               }
@@ -4149,7 +4287,7 @@ function Register-CancellationHandler {
 
           if ($active.TestProcess -and (-not $active.TestProcess.HasExited)) {
             try { $active.TestProcess.Kill() } catch { }
-            try { $active.TestProcess.WaitForExit(5000) } catch { }
+            try { [void]$active.TestProcess.WaitForExit(5000) } catch { }
           }
         }
       }
@@ -4617,22 +4755,36 @@ try {
   Write-ParallelLog -Message "Processing completed. Success=$success Failed=$failed SkippedOrCanceled=$skipped Elapsed=$($elapsed.ToString('hh\:mm\:ss'))" -Target Both
 
   foreach ($failedJob in @($sync.Values | Where-Object { $_.State -eq 'Failed' } | Sort-Object Id)) {
-    $firstError = "No error line captured"
+    $errorDetails = "No error line captured"
     if (-not [string]::IsNullOrWhiteSpace($failedJob.Error)) {
-      $firstError = $failedJob.Error.Trim()
+      $errorDetails = $failedJob.Error.Trim()
     }
 
-    Write-ParallelLog -Message "Failed item: $($failedJob.Item.FullName) | FirstError: $firstError" -Level Error -Target Both -JobId $failedJob.Id
+    Write-ParallelLog -Message "Failed item: $($failedJob.Item.FullName) | ErrorDetails: $errorDetails" -Level Error -Target Both -JobId $failedJob.Id
+  }
+
+  if (($failed -gt 0) -and $script:LogEnabled) {
+    Write-ParallelLog -Message "Failure diagnostics (commands and full ffmpeg stderr): $($script:logFilePath)" -Target Both
   }
 
 }
 catch {
+  # Log the originating failure first; a fault during shutdown cleanup must never mask the root cause.
+  $originalFailure = $_
+  Write-ParallelLog -Message $originalFailure.Exception.Message -Level Error -Target Both
+  Write-ParallelLog -Message $originalFailure.ScriptStackTrace -Level Error -Target Log
+
   if ($sync -or $pending -or $candidates) {
-    $canceledPendingCount += Stop-ParallelExecution -StateTable $sync -PendingQueue $pending -CandidateQueue $candidates -Reason "Unhandled exception"
+    try {
+      $canceledPendingCount += Stop-ParallelExecution -StateTable $sync -PendingQueue $pending -CandidateQueue $candidates -Reason "Unhandled exception"
+    }
+    catch {
+      Write-ParallelLog -Message "Shutdown cleanup after the unhandled exception also failed: $($_.Exception.Message)" -Level Error -Target Both
+      Write-ParallelLog -Message $_.ScriptStackTrace -Level Error -Target Log
+    }
   }
-  Write-ParallelLog -Message $_.Exception.Message -Level Error -Target Both
-  Write-ParallelLog -Message $_.ScriptStackTrace -Level Error -Target Log
-  throw
+
+  throw $originalFailure
 }
 finally {
   # Ctrl+C may bypass the normal scheduler shutdown path; enforce child-process cleanup here.
@@ -4646,7 +4798,7 @@ finally {
         }
 
         if ($killed) {
-          try { $active.Process.WaitForExit(5000) }  # timeout guard
+          try { [void]$active.Process.WaitForExit(5000) }  # timeout guard
           catch {
             Write-VerboseParallelLog -Message "Exception while waiting for ffmpeg process to exit: $($_.Exception.Message)" -JobId $active.Id
           }
@@ -4663,7 +4815,7 @@ finally {
         }
 
         if ($testKilled) {
-          try { $active.TestProcess.WaitForExit(5000) } catch { }
+          try { [void]$active.TestProcess.WaitForExit(5000) } catch { }
           $active.TestProcess = $null
           $active.State = 'Skipped'
           $active.Status = 'Canceled'
