@@ -412,6 +412,7 @@ Use environment variables as primary config (checked first), with ConfigPath as 
 | `-UserFilter` | scriptblock | All files | Custom filter for selecting files |
 | `-AudioLang` | string[] | @("eng","jpn") | ISO 639-2 audio language codes to keep; supports one or many values |
 | `-SubLang` | string[] | @("eng") | ISO 639-2 subtitle language codes to keep; supports one or many values |
+| `-UnmappableSubtitleAction` | string | Recover | How to handle subtitle streams with an unidentifiable codec: `Recover` or `Exclude` |
 | `-LastRunDate` | datetime | - | Only process files modified after this date |
 | `-SkipFileLock` | switch | false | Skip file lock check (process files even if in use) |
 | `-Analyze` | switch | false | Analyze metadata and generate report files without encoding |
@@ -442,6 +443,35 @@ Special values are supported in either singular or array form.
 | `nomap` or `none` | No streams of that type are mapped — the track is completely excluded from the output. |
 
 If the source file contains no audio or subtitle streams at all, the map is made optional so ffmpeg does not error out.
+
+### Unmappable Subtitle Streams
+
+Some files carry subtitle tracks whose codec ffmpeg cannot identify. The most common real-world case is a matroska track written with the **non-standard CodecID `S_TEXT/WEBVTT`** — the Matroska spec defines WebVTT as `D_WEBVTT/SUBTITLES`, so ffmpeg's demuxer table does not recognize it and reports:
+
+```
+[matroska,webm] Unknown/unsupported AVCodecID S_TEXT/WEBVTT.
+[matroska,webm] Could not find codec parameters for stream 2 (Subtitle: none): unknown codec
+```
+
+ffprobe then reports the stream with **no `codec_name`**. Copying such a stream makes the matroska muxer fail while writing the output header with `Subtitle codec none (0) is not supported`, aborting the entire encode with exit code `-40` (`Function not implemented`) — even though the video and audio are perfectly fine.
+
+These streams still contain ordinary subtitle text, so the script recovers them rather than discarding them. Behavior is controlled by `-UnmappableSubtitleAction`:
+
+| Value | Outcome |
+|---|---|
+| `Recover` (default) | Forces the `subrip` decoder on the affected **input** stream (`-c:s:<ordinal> subrip`) so ffmpeg can parse it. The subtitles are preserved in the output as `subrip` with all cues and timings intact. |
+| `Exclude` | Drops the affected streams using explicit negative maps (`-map -0:<index>`) appended after the positive selector. Use this if a recovered track decodes to garbage. |
+
+In both modes a warning naming each affected stream is written to the console and the log:
+
+- `Recovering 1 subtitle stream(s) with an unidentified codec by forcing the 'subrip' decoder: #2 (eng)`
+- `Excluding 1 subtitle stream(s) with an unidentified codec that cannot be stream-copied: #2 (eng)`
+
+Notes:
+
+- The decoder override is applied **per stream** by subtitle ordinal, so correctly identified subtitle tracks in the same file are never affected
+- In `Exclude` mode, `-disposition:s:N` indices are computed over the kept streams only
+- Video and audio streams are never affected by either mode
 
 ### Default Stream Selection
 
@@ -492,6 +522,8 @@ If none are provided, the script uses discovery fallback (loaded config director
 - **Per-Job Progress Log Format**: `ffmpeg_h265_progress_job{JobId}_YYYYMMDDHHMMSS_{PID}.log` (when `-LogVerbose` is enabled)
 - **Auto-cleanup**: Logs not written to for 24 hours, or for 1 hour if smaller than 2KB, are automatically removed. Logs from other PowerShell sessions that are still open are kept for up to 7 days after the last write
 - **Thread-safe**: Mutex-protected logging for parallel operations
+- **Failure diagnostics**: Failed encodes and preflight attempts record the failed command and every nonblank stderr line in the main log with `-LogEnabled`; `-LogVerbose` and `-ShowOutputCmd` are not required. Console failure messages include the last eight nonblank stderr lines, rather than only the first (which may be informational). Exhausted preflight failures retain the exit code and diagnostic tail.
+- **Final failure summary**: After progress bars close, each failed item is listed again with `ErrorDetails`, followed by the main log location when file logging is enabled. The script does not pause or keep an externally launched console open.
 
 When encoding jobs are queued, the script also acquires a per-file cross-process mutex and writes lock metadata in the processing directory (including owning `PID`, process start time, and script identity). These queue locks are released and metadata files are removed on normal completion, cancellation/abort, and PowerShell engine exit handling. On the next startup, stale queue lock metadata files left by previously terminated processes are cleaned up automatically by validating whether the recorded script process is still active.
 
@@ -525,15 +557,25 @@ Upgrade to PowerShell 7.5+: Download from [PowerShell GitHub Releases](https://g
 
 ### Hardware encoding fails
 
+- Run with `-LogEnabled` and inspect the full `ffmpeg stderr:` entries for the failed job in the main log. A line such as `ffmpeg stats and -progress period set to 0.25.` is informational, not the reason for failure.
+- If the console closes too quickly, run the script from an existing PowerShell window. Use `-NoProgress` to avoid progress-bar redraws while diagnosing failures.
 - Verify FFmpeg build includes your target encoder support: `ffmpeg -encoders | Select-String "hevc_nvenc|hevc_amf|hevc_qsv"`
 - Verify available hardware acceleration backends on this OS: `ffmpeg -hwaccels` (for example `cuda`, `qsv`, `vaapi`, `d3d11va`, `dxva2`, `vulkan`)
 - Force a specific backend when needed: `-Encoder nvenc`, `-Encoder amf`, `-Encoder qsv`, or `-Encoder software`
 - Update GPU drivers to latest version
 
+### Encode fails with exit code -40
+
+- Exit code `-40` is `AVERROR(ENOSYS)` ("Function not implemented") and is usually raised by the muxer while writing the output header, not by the encoder.
+- The most common cause is a subtitle track with an unidentifiable codec (typically the non-standard `S_TEXT/WEBVTT` matroska CodecID), which cannot be stream-copied. The script now recovers those streams automatically — look for a `Recovering N subtitle stream(s) with an unidentified codec` warning in the log. See [Unmappable Subtitle Streams](#unmappable-subtitle-streams).
+- If a recovered subtitle track looks like garbage in the output, re-run with `-UnmappableSubtitleAction Exclude` to drop it instead.
+- If neither warning appears, run with `-LogEnabled` and inspect the `ffmpeg stderr:` entries; a line such as `Could not write header (incorrect codec parameters ?)` identifies the offending output stream.
+
 ### Progress bars not displaying
 
 - Run in PowerShell console (not PowerShell ISE)
 - Use `-NoProgress` switch to disable progress bars and use text output instead
+- When output is redirected (scheduled tasks, CI, `> file.log`), the console buffer width is unavailable; the script falls back to the host buffer size and then to a width of 120 instead of failing
 
 ### Out of memory errors
 

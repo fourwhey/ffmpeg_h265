@@ -3584,7 +3584,7 @@ function Start-EncodeProcess {
     }
   }
 
-  Write-ParallelLog -Message "Started encoding: $($item.Name)" -Target Both -JobId $JobId
+  Write-ParallelLog -Message "Started: $($item.Name)" -Target Both -JobId $JobId
 }
 
 function Update-ProgressState {
@@ -3771,7 +3771,7 @@ function Update-ProgressState {
         $job.State = "Completed"
         $job.Percent = 100.0
         $job.Status = "Completed"
-        Write-ParallelLog -Message "Completed encoding: $($job.Item.Name)" -Target Both -JobId $k
+        Write-ParallelLog -Message "Completed: $($job.Item.Name)" -Target Both -JobId $k
       }
       else {
         $job.State = "Failed"
