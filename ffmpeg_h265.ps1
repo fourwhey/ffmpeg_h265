@@ -4358,26 +4358,42 @@ Initialize-ChildProcessContainment
 Start-ChildProcessWatchdog
 Register-CancellationHandler
 
-# Clean up old log files (main logs and progress dumps).
+# Clean up old log files. The filter covers both main logs and progress dumps
+# (<prefix>_progress_job*.log).
 $logFilter = Join-Path $script:log_path "${script:LogPrefix}_*.log"
-$progressFilter = Join-Path $script:log_path "${script:LogPrefix}_progress_job*.log"
-$oldLogs = @(Get-Item -Path $logFilter, $progressFilter -ErrorAction SilentlyContinue | Where-Object {
-    $_.FullName -ne $script:logFilePath -and $_.CreationTime -lt (Get-Date).AddMinutes(-60)
+$oldLogs = @(Get-Item -Path $logFilter -ErrorAction SilentlyContinue | Where-Object {
+    $_.FullName -ne $script:logFilePath -and $_.LastWriteTime -lt (Get-Date).AddMinutes(-60)
   })
 if ($oldLogs.Count -gt 0) {
   Write-ParallelLog -Message "Cleaning up $($oldLogs.Count) old log file(s)..." -Target Both
   $removedCount = 0
   foreach ($log in $oldLogs) {
-    # Use file timestamps instead of name parsing so cleanup works regardless of
-    # script prefix shape (for example names that already contain underscores).
-    $isOld = $log.CreationTime -lt (Get-Date).AddDays(-1)
-    if (-not $isOld) {
-      $isOld = $log.LastWriteTime -lt (Get-Date).AddDays(-1)
+    # Generated names end in _<PID>.log. Keep logs whose owning instance is still
+    # running, however quiet it is. A process that started after the log was created
+    # merely reused the PID; if the start time is unreadable, assume it is the owner.
+    if ($log.Name -match '_(\d+)\.log$') {
+      $owner = Get-Process -Id $Matches[1] -ErrorAction SilentlyContinue
+      if ($owner) {
+        $ownerStarted = try { $owner.StartTime } catch { $null }
+        if (-not $ownerStarted -or $ownerStarted -le $log.CreationTime) { continue }
+      }
     }
 
+    # Age is measured from the last write so long-running logs are not seen as old.
+    $isOld = $log.LastWriteTime -lt (Get-Date).AddDays(-1)
+
     if ($isOld -or ($log.Length -lt 2KB)) {
-      Remove-Item -LiteralPath $log.FullName -Force -ErrorAction SilentlyContinue
-      $removedCount++
+      # Another instance or OneDrive may remove the file after it was listed.
+      # File.Delete treats an already-missing file as success, whereas Remove-Item
+      # can still print an error for it despite -ErrorAction SilentlyContinue.
+      try {
+        if ($log.IsReadOnly) { $log.IsReadOnly = $false }
+        [System.IO.File]::Delete($log.FullName)
+        $removedCount++
+      }
+      catch {
+        Write-VerboseParallelLog -Message "Unable to remove old log file '$($log.FullName)': $($_.Exception.Message)"
+      }
     }
   }
   if ($removedCount -gt 0) {

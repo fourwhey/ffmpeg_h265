@@ -490,7 +490,7 @@ If none are provided, the script uses discovery fallback (loaded config director
 
 - **Main Log Format**: `ffmpeg_h265_YYYYMMDDHHMMSSFFFF_{PID}.log`
 - **Per-Job Progress Log Format**: `ffmpeg_h265_progress_job{JobId}_YYYYMMDDHHMMSS_{PID}.log` (when `-LogVerbose` is enabled)
-- **Auto-cleanup**: Logs older than 24 hours or smaller than 2KB are automatically removed
+- **Auto-cleanup**: Logs not written to for 24 hours, or for 1 hour if smaller than 2KB, are automatically removed. Logs of instances that are still running are kept
 - **Thread-safe**: Mutex-protected logging for parallel operations
 
 When encoding jobs are queued, the script also acquires a per-file cross-process mutex and writes lock metadata in the processing directory (including owning `PID`, process start time, and script identity). These queue locks are released and metadata files are removed on normal completion, cancellation/abort, and PowerShell engine exit handling. On the next startup, stale queue lock metadata files left by previously terminated processes are cleaned up automatically by validating whether the recorded script process is still active.
