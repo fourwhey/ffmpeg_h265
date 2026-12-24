@@ -4368,11 +4368,16 @@ if ($oldLogs.Count -gt 0) {
   Write-ParallelLog -Message "Cleaning up $($oldLogs.Count) old log file(s)..." -Target Both
   $removedCount = 0
   foreach ($log in $oldLogs) {
-    # Generated names end in _<PID>.log. Keep logs whose owning instance is still
-    # running, however quiet it is. A process that started after the log was created
-    # merely reused the PID; if the start time is unreadable, assume it is the owner.
-    if ($log.Name -match '_(\d+)\.log$') {
-      $owner = Get-Process -Id $Matches[1] -ErrorAction SilentlyContinue
+    # Generated names end in _<PID>.log, where the PID is the host shell's. Keep logs
+    # of other live hosts, but only for 7 days after the last write: a shell can stay
+    # open long after its run finished. Earlier runs in this same host are over, so
+    # they get no protection. A process that started after the log was created merely
+    # reused the PID; if the start time is unreadable, assume it is the owner.
+    $ownerPid = 0
+    if ($log.Name -match '_(\d+)\.log$' -and [int]::TryParse($Matches[1], [ref]$ownerPid) -and
+      $ownerPid -ne $PID -and $log.LastWriteTime -gt (Get-Date).AddDays(-7)) {
+      $owner = $null
+      try { $owner = Get-Process -Id $ownerPid -ErrorAction Stop } catch { }
       if ($owner) {
         $ownerStarted = try { $owner.StartTime } catch { $null }
         if (-not $ownerStarted -or $ownerStarted -le $log.CreationTime) { continue }
@@ -4392,7 +4397,8 @@ if ($oldLogs.Count -gt 0) {
         $removedCount++
       }
       catch {
-        Write-VerboseParallelLog -Message "Unable to remove old log file '$($log.FullName)': $($_.Exception.Message)"
+        # Log-only writes rethrow on failure; cleanup problems must not end the run.
+        try { Write-VerboseParallelLog -Message "Unable to remove old log file '$($log.FullName)': $($_.Exception.Message)" } catch { }
       }
     }
   }
